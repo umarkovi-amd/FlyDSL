@@ -121,6 +121,45 @@ def test_f16_gemm_correctness(M, N, K, in_dtype, out_dtype):
     assert verify_output(C.float(), C_ref, atol=0.05, rtol=0.05)
 
 
+@pytest.mark.parametrize(
+    "M, N, K",
+    [
+        pytest.param(128, 128, 64, id="128x128x64"),  # two k-tiles: prologue and tail only, no main loop
+        pytest.param(256, 384, 96, id="256x384x96"),  # odd k-tile count
+        pytest.param(384, 256, 1056, id="384x256x1056"),  # main loop plus odd tail
+        pytest.param(512, 512, 512, id="512x512x512", marks=pytest.mark.large_shape),
+    ],
+)
+@pytest.mark.parametrize(
+    "in_dtype, out_dtype, rounding",
+    [("bf16", "bf16", "rn"), ("f16", "f16", "rn"), ("bf16", "f32", "rn"), ("bf16", "bf16", "rs")],
+)
+def test_f16_gemm_b_kn_layout(M, N, K, in_dtype, out_dtype, rounding):
+    """b_layout="kn" (B[K,N] through global_load_tr_b128) gives the same bits as the default on B_T = B.T."""
+    _requires_rdna4()
+
+    in_torch = torch.bfloat16 if in_dtype == "bf16" else torch.float16
+    out_torch = {"bf16": torch.bfloat16, "f16": torch.float16, "f32": torch.float32}[out_dtype]
+    torch.manual_seed(42)
+    A = torch.randn(M, K, dtype=in_torch, device="cuda") * 0.1
+    B = torch.randn(K, N, dtype=in_torch, device="cuda") * 0.1
+    stream = torch.cuda.current_stream()
+    seed = (7,) if rounding == "rs" else ()
+
+    def run(b_layout, b):
+        launch_fn, *_ = _create_wmma_gemm_module_gfx12(
+            M, N, K, in_dtype=in_dtype, out_dtype=out_dtype, rounding=rounding, b_layout=b_layout
+        )
+        C = torch.zeros(M, N, dtype=out_torch, device="cuda")
+        launch_fn(C, A, b, stream, *seed)
+        torch.cuda.synchronize()
+        return C
+
+    C_kn = run("kn", B)
+    assert torch.equal(C_kn, run("nk", B.T.contiguous()))
+    assert verify_output(C_kn.float(), A.float() @ B.float(), atol=0.05, rtol=0.05)
+
+
 def test_f16_gemm_stochastic_rounding():
     """BF16 GEMM with the stochastic-rounding epilogue: bounded, seed-varying, reproducible.
 

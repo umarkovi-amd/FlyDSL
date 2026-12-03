@@ -6,7 +6,8 @@ Architecture:
 - Each wave: 4 M-repeats x 4 N-repeats (64x64 output per wave)
 - 2 K-steps per tile (BLOCK_K=32, WMMA_K=16) -> 32 WMMAs per tile
 - Double-buffered LDS (ping-pong): compute from stage[i%2], prefetch into the other
-- A[M,K] row-major GMEM, B_T[N,K] row-major GMEM
+- A[M,K] row-major GMEM; B either as B_T[N,K] row-major (b_layout="nk", default)
+  or as B[K,N] row-major (b_layout="kn")
 - K-padding on the LDS tiles for bank conflict avoidance
 
 All of the fragment index math is derived from the `gfx120x.wmma` MMA atom
@@ -21,12 +22,18 @@ LDS layout (per stage):
 
 Pipeline: split GMEM->register load and register->LDS store, double buffered.
 
-Computes C[M,N] = A[M,K] @ B_T[N,K]^T
+With b_layout="kn", B is read with the gfx120 transposing load
+(``fx.rocdl.rdna4.global_load_tr_b128``) straight into the WMMA B registers,
+one k-tile ahead, and never goes through LDS. That halves the LDS footprint and
+avoids a separate transpose of a B that is only available as B[K,N] at run time.
+
+Computes C[M,N] = A[M,K] @ B_T[N,K]^T (b_layout="nk") or A[M,K] @ B[K,N] (b_layout="kn")
 """
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr.rocdl import rdna4
 from flydsl.expr.typing import Vector as Vec
 from kernels.common.kernels_common import cvt_sr_f32_to_bf16
 
@@ -55,6 +62,7 @@ def create_wmma_gemm_module(
     group_m=8,
     a_k_pad=8,  # K-padding for A in LDS (bank conflict avoidance)
     b_k_pad=8,  # K-padding for B in LDS
+    b_layout="nk",  # "nk": B_T[N,K] through LDS; "kn": B[K,N] via global_load_tr_b128, no LDS for B
 ):
     BLOCK_M = WMMA_M * reg_m * waves_m  # 16*4*2 = 128
     BLOCK_N = WMMA_N * reg_n * waves_n  # 16*4*2 = 128
@@ -66,6 +74,8 @@ def create_wmma_gemm_module(
     assert rounding in ("rn", "rs"), f"rounding must be 'rn' or 'rs', got {rounding!r}"
     if rounding == "rs":
         assert out_dtype == "bf16", "stochastic rounding currently supports bf16 output only"
+    assert b_layout in ("nk", "kn"), f"b_layout must be 'nk' or 'kn', got {b_layout!r}"
+    b_kn = b_layout == "kn"
 
     elem_cls = fx.BFloat16 if in_dtype == "bf16" else fx.Float16
     out_elem_cls = {"bf16": fx.BFloat16, "f16": fx.Float16, "f32": fx.Float32}[out_dtype]
@@ -105,12 +115,21 @@ def create_wmma_gemm_module(
     loop_end = (num_k_tiles - tail) // 2
     k_tail0 = num_k_tiles - tail  # always even, so peeled stage == j % 2
 
-    @fx.struct
-    class SharedStorage:
-        a0: fx.Array[elem_cls, LDS_A_ELEMS, 16]
-        b0: fx.Array[elem_cls, LDS_B_ELEMS, 16]
-        a1: fx.Array[elem_cls, LDS_A_ELEMS, 16]
-        b1: fx.Array[elem_cls, LDS_B_ELEMS, 16]
+    if b_kn:  # B goes straight to registers, so only A is staged in LDS
+
+        @fx.struct
+        class SharedStorage:
+            a0: fx.Array[elem_cls, LDS_A_ELEMS, 16]
+            a1: fx.Array[elem_cls, LDS_A_ELEMS, 16]
+
+    else:
+
+        @fx.struct
+        class SharedStorage:
+            a0: fx.Array[elem_cls, LDS_A_ELEMS, 16]
+            b0: fx.Array[elem_cls, LDS_B_ELEMS, 16]
+            a1: fx.Array[elem_cls, LDS_A_ELEMS, 16]
+            b1: fx.Array[elem_cls, LDS_B_ELEMS, 16]
 
     @flyc.kernel
     def wmma_gemm_kernel(
@@ -135,12 +154,14 @@ def create_wmma_gemm_module(
         bid_n = pid_in_group // effective_group_m
 
         gA = fx.rocdl.make_buffer_tensor(arg_a)
-        gB = fx.rocdl.make_buffer_tensor(arg_bt)
+        if const_expr(not b_kn):
+            gB = fx.rocdl.make_buffer_tensor(arg_bt)
         gC = fx.rocdl.make_buffer_tensor(arg_c)
 
         # Block tiles: A/B keep the K mode so the pipeline can index k-tiles.
         tA = fx.flat_divide(gA, fx.make_tile(BLOCK_M, BLOCK_K))[None, None, bid_m, None]
-        tB = fx.flat_divide(gB, fx.make_tile(BLOCK_N, BLOCK_K))[None, None, bid_n, None]
+        if const_expr(not b_kn):
+            tB = fx.flat_divide(gB, fx.make_tile(BLOCK_N, BLOCK_K))[None, None, bid_n, None]
         tC = fx.flat_divide(gC, fx.make_tile(BLOCK_M, BLOCK_N))[None, None, bid_m, bid_n]
 
         buf_copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), elem_cls)
@@ -150,32 +171,62 @@ def create_wmma_gemm_module(
         thr_mma = tiled_mma.thr_slice(tid)
         thr_g2s = tiled_copy_g2s.get_slice(tid)
         thr_s2r_A = fx.make_tiled_copy_A(uni_copy, tiled_mma).get_slice(tid)
-        thr_s2r_B = fx.make_tiled_copy_B(uni_copy, tiled_mma).get_slice(tid)
+        if const_expr(not b_kn):
+            thr_s2r_B = fx.make_tiled_copy_B(uni_copy, tiled_mma).get_slice(tid)
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         sA_stages = [
             fx.make_view(arr.ptr, fx.make_layout((BLOCK_M, BLOCK_K), (BLOCK_K_PAD_A, 1))) for arr in (lds.a0, lds.a1)
         ]
-        sB_stages = [
-            fx.make_view(arr.ptr, fx.make_layout((BLOCK_N, BLOCK_K), (BLOCK_K_PAD_B, 1))) for arr in (lds.b0, lds.b1)
-        ]
+        if const_expr(b_kn):
+            # No B in LDS: this view only gives make_fragment_B its (BLOCK_N, BLOCK_K) shape and is never accessed.
+            sB_stages = [fx.make_view(lds.a0.ptr, fx.make_layout((BLOCK_N, BLOCK_K), (BLOCK_K_PAD_B, 1)))]
+        else:
+            sB_stages = [
+                fx.make_view(arr.ptr, fx.make_layout((BLOCK_N, BLOCK_K), (BLOCK_K_PAD_B, 1)))
+                for arr in (lds.b0, lds.b1)
+            ]
 
         # Partitions
         pA_g = thr_g2s.partition_S(tA)
-        pB_g = thr_g2s.partition_S(tB)
+        if const_expr(not b_kn):
+            pB_g = thr_g2s.partition_S(tB)
         pA_s = [thr_g2s.partition_D(s) for s in sA_stages]
-        pB_s = [thr_g2s.partition_D(s) for s in sB_stages]
+        if const_expr(not b_kn):
+            pB_s = [thr_g2s.partition_D(s) for s in sB_stages]
         pA_s2r = [thr_s2r_A.partition_S(s) for s in sA_stages]
-        pB_s2r = [thr_s2r_B.partition_S(s) for s in sB_stages]
+        if const_expr(not b_kn):
+            pB_s2r = [thr_s2r_B.partition_S(s) for s in sB_stages]
 
         # Fragments
         frag_copy_A = fx.make_fragment_like(pA_s[0][None, None, None])
-        frag_copy_B = fx.make_fragment_like(pB_s[0][None, None, None])
+        if const_expr(not b_kn):
+            frag_copy_B = fx.make_fragment_like(pB_s[0][None, None, None])
         frag_A = thr_mma.make_fragment_A(sA_stages[0])
         frag_B = thr_mma.make_fragment_B(sB_stages[0])
         frag_C = thr_mma.make_fragment_C(tC)
         frag_A_retile = thr_s2r_A.retile(frag_A)
-        frag_B_retile = thr_s2r_B.retile(frag_B)
+        if const_expr(not b_kn):
+            frag_B_retile = thr_s2r_B.retile(frag_B)
+
+        # b_layout="kn": each wave loads its own B operands from B[K,N]. Repeat rn of wave column wave_n covers
+        # N tile rn * waves_n + wave_n of the block (the tiled-MMA repeat order).
+        # The lane's offset is 64-bit, so the per-(ki, rn) steps stay compile-time constants that fold into the
+        # load's immediate offset instead of costing a 64-bit address computation per load.
+        if const_expr(b_kn):
+            wave_n = (tid // WAVE_SIZE) % waves_n
+            b_lane_off = fx.Int64(
+                bid_n * BLOCK_N + wave_n * WMMA_N + rdna4.global_load_tr_b128_lane_offset(tid % WAVE_SIZE, N)
+            )
+
+        def load_b_kn(k_tile):
+            k_tile_off = b_lane_off + fx.Int64(k_tile) * (BLOCK_K * N)
+            vecs = []
+            for ki in range_constexpr(k_iters):
+                for rn in range_constexpr(reg_n):
+                    step = ki * WMMA_K * N + rn * waves_n * WMMA_N
+                    vecs.append(rdna4.global_load_tr_b128(arg_bt, k_tile_off + step, elem_cls))
+            return vecs
 
         copy_out = fx.make_copy_atom(fx.rocdl.BufferCopy(out_elem_cls.width), out_elem_cls)
         thr_r2g_C = fx.make_tiled_copy_C(copy_out, tiled_mma).get_slice(tid)
@@ -188,53 +239,72 @@ def create_wmma_gemm_module(
 
         # ── Pipeline stages ───────────────────────────────────────────
         def gmem_to_reg(k_tile):
+            """Issue the global loads of `k_tile`. Returns the B operand vectors for b_layout="kn", else []."""
             fx.copy(buf_copy, pA_g[None, None, None, k_tile], frag_copy_A)
+            if const_expr(b_kn):
+                return load_b_kn(k_tile)
             fx.copy(buf_copy, pB_g[None, None, None, k_tile], frag_copy_B)
+            return []
 
         def reg_to_lds(stage):
             fx.copy(uni_copy, frag_copy_A, pA_s[stage][None, None, None])
-            fx.copy(uni_copy, frag_copy_B, pB_s[stage][None, None, None])
+            if const_expr(not b_kn):
+                fx.copy(uni_copy, frag_copy_B, pB_s[stage][None, None, None])
 
-        def mma_kloop(stage):
+        def mma_kloop(stage, b_vecs):
             # All B operands for a k-step first, then one A at a time: keeps
             # only reg_n B + 1 A fragment live on top of the accumulators.
             for ki in range_constexpr(k_iters):
-                fx.copy(uni_copy, pB_s2r[stage][None, None, ki], frag_B_retile[None, None, ki])
+                if const_expr(b_kn):
+                    for rn in range_constexpr(reg_n):
+                        frag_B[None, rn, ki].store(Vec(b_vecs[ki * reg_n + rn]))
+                else:
+                    fx.copy(uni_copy, pB_s2r[stage][None, None, ki], frag_B_retile[None, None, ki])
                 fx.copy(uni_copy, pA_s2r[stage][None, None, ki], frag_A_retile[None, None, ki])
                 fx.gemm(tiled_mma, frag_C, frag_A[None, None, ki], frag_B[None, None, ki], frag_C)
 
-        def compute_tile(stage, next_k_tile):
-            """Compute the tile resident in `stage`, prefetching `next_k_tile`."""
+        def compute_tile(stage, next_k_tile, b_vecs):
+            """Compute the tile resident in `stage` (B operands in `b_vecs` for "kn"), prefetching `next_k_tile`.
+
+            Returns the prefetched B operand vectors for b_layout="kn", else [].
+            """
             do_next = next_k_tile is not None
+            b_next = []
             if const_expr(do_next):
-                gmem_to_reg(next_k_tile)
-            mma_kloop(stage)
+                b_next = gmem_to_reg(next_k_tile)
+            mma_kloop(stage, b_vecs)
             if const_expr(do_next):
                 reg_to_lds(stage ^ 1)
                 # Publishes the prefetched tile and retires this tile's LDS
                 # reads before the next iteration overwrites `stage`.
                 gpu.barrier()
+            return b_next
 
         # ── Prologue ──────────────────────────────────────────────────
         frag_C.fill(0)
-        gmem_to_reg(fx.Int32(0))
+        b_cur = gmem_to_reg(fx.Int32(0))
         reg_to_lds(0)
         gpu.barrier()
 
         # ── Main tile loop: 2 tiles per iteration ─────────────────────
         if const_expr(loop_end > 0):
-            for iv, state in range(0, loop_end, 1, init=[frag_C.load()]):
+            # The prefetched B operands ("kn") are carried through the loop next to the accumulators.
+            for iv, state in range(0, loop_end, 1, init=[frag_C.load()] + b_cur):
                 frag_C.store(state[0])
                 k_base = iv * 2
-                compute_tile(0, fx.Int32(k_base + 1))
-                compute_tile(1, fx.Int32(k_base + 2))
-                results = yield [frag_C.load()]
-            frag_C.store(results)
+                b_next = compute_tile(0, fx.Int32(k_base + 1), list(state[1:]))
+                b_next = compute_tile(1, fx.Int32(k_base + 2), b_next)
+                results = yield [frag_C.load()] + b_next
+            if const_expr(b_kn):
+                frag_C.store(results[0])
+                b_cur = list(results[1:])
+            else:
+                frag_C.store(results)
 
         # ── Peeled tail ───────────────────────────────────────────────
         for j in range_constexpr(tail):
             k_next = k_tail0 + j + 1
-            compute_tile(j % 2, fx.Int32(k_next) if const_expr(k_next < num_k_tiles) else None)
+            b_cur = compute_tile(j % 2, fx.Int32(k_next) if const_expr(k_next < num_k_tiles) else None, b_cur)
 
         # ── Epilogue ──────────────────────────────────────────────────
         if const_expr(out_elem_cls is not fx.Float32):
@@ -281,7 +351,10 @@ def create_wmma_gemm_module(
         )
 
         arg_a_2d = fx.make_view(fx.get_iter(arg_a), fx.make_layout((M, K), (K, 1)))
-        arg_bt_2d = fx.make_view(fx.get_iter(arg_bt), fx.make_layout((N, K), (K, 1)))
+        if const_expr(b_kn):  # arg_bt holds B[K,N]
+            arg_bt_2d = fx.make_view(fx.get_iter(arg_bt), fx.make_layout((K, N), (N, 1)))
+        else:
+            arg_bt_2d = fx.make_view(fx.get_iter(arg_bt), fx.make_layout((N, K), (K, 1)))
         arg_c_2d = fx.make_view(fx.get_iter(arg_c), fx.make_layout((M, N), (N, 1)))
 
         c1 = 1

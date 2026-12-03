@@ -550,7 +550,7 @@ What operation do you need?
 | `kernels/conv/conv3d_autotune.py` | Conv opt-in autotune adopter (bf16 tiles x WGM, fp8 WGM) |
 | `kernels/conv/conv3d_implicit_fp8.py` | FP8 implicit-GEMM convolution (gfx95x) |
 | `kernels/comm/custom_all_reduce.py` | Multi-GPU all-reduce |
-| `kernels/gemm/rdna_f16_gemm.py` | RDNA FP16 GEMM |
+| `kernels/gemm/rdna_f16_gemm.py` | RDNA4 BF16/FP16 GEMM; B as `B_T[N,K]` (default) or as `B[K,N]` with `b_layout="kn"` (transposing global loads, no LDS for B) |
 | `kernels/gemm/rdna_fp8_preshuffle_gemm.py` | RDNA FP8 GEMM |
 | `kernels/gemm/gemm_common_gfx1250.py` | GFX1250 GEMM common |
 | `kernels/gemm/gemm_bf16_gfx1250.py` | GFX1250 BF16/FP16 GEMM |
