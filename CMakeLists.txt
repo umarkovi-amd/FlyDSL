@@ -31,7 +31,16 @@ endif()
 # whenever a kernel calls __ocml_* / __ockl_*.  Bundle it into the Python
 # package so that lookup does not depend on where the container installs ROCm.
 # Override the source with -DFLYDSL_ROCM_BITCODE_DIR=<dir>.
+# Search order matches the HIP lookup in lib/Runtime/ROCm: ROCm env vars, then
+# the pip-installed ROCm SDK (`rocm-sdk path --root`), then /opt/rocm.
 if(NOT FLYDSL_ROCM_BITCODE_DIR)
+  execute_process(COMMAND rocm-sdk path --root
+                  OUTPUT_VARIABLE _rocm_sdk_root
+                  RESULT_VARIABLE _rocm_sdk_result
+                  OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  if(NOT _rocm_sdk_result STREQUAL "0")
+    set(_rocm_sdk_root "")
+  endif()
   find_path(FLYDSL_ROCM_BITCODE_DIR ocml.bc
     HINTS
       "$ENV{ROCM_PATH}/amdgcn/bitcode"
@@ -40,6 +49,8 @@ if(NOT FLYDSL_ROCM_BITCODE_DIR)
       "$ENV{ROCM_ROOT}/lib/llvm/amdgcn/bitcode"
       "$ENV{ROCM_HOME}/amdgcn/bitcode"
       "$ENV{ROCM_HOME}/lib/llvm/amdgcn/bitcode"
+      "${_rocm_sdk_root}/amdgcn/bitcode"
+      "${_rocm_sdk_root}/lib/llvm/amdgcn/bitcode"
       "/opt/rocm/amdgcn/bitcode"
       "/opt/rocm/lib/llvm/amdgcn/bitcode"
     NO_DEFAULT_PATH)
